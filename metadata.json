@@ -1,0 +1,6 @@
+{
+  "name": "ZanstExam — پلاتفۆرمی تاقیکردنەوەی ئەلیکترۆنی",
+  "description": "Production-grade RTL-first Online Examination & Assessment System supporting Kurdish (Sorani), Arabic, and English with RBAC, LaTeX question engine, anti-cheat proctoring, and analytics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
