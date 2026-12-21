@@ -3,7 +3,10 @@ import { GraduationCap, LogOut, RefreshCw } from 'lucide-react';
 import { AdminDashboard } from './components/AdminDashboard';
 import { AuthScreen } from './components/AuthScreen';
 import { ExamRoom } from './components/ExamRoom';
+import { OfflineIndicator } from './components/OfflineIndicator';
 import { PrintControlsBar } from './components/PrintControlsBar';
+import { PublicVerifyPage } from './components/PublicVerifyPage';
+import { PWAInstallButton } from './components/PWAInstallButton';
 import { StudentDashboard } from './components/StudentDashboard';
 import { TeacherDashboard } from './components/TeacherDashboard';
 import { LANGUAGES, translations } from './i18n/translations';
@@ -20,6 +23,7 @@ import {
   LanguageCode,
   PrintSettings,
   Question,
+  Subject,
   Submission,
   SystemDatabase,
   User,
@@ -59,6 +63,7 @@ export default function App() {
   >(null);
 
   const [db, setDb] = useState<SystemDatabase | null>(null);
+  const [departmentSubjects, setDepartmentSubjects] = useState<Subject[]>([]);
   const [passwordVault, setPasswordVault] = useState<Record<string, string>>({});
   const [serverOffsetMs, setServerOffsetMs] = useState(0);
   const [loading, setLoading] = useState(false);
@@ -66,6 +71,22 @@ export default function App() {
 
   const [adminTab, setAdminTab] = useState('overview');
   const [teacherTab, setTeacherTab] = useState('overview');
+  const [studentTab, setStudentTab] = useState<'myExams' | 'results' | 'practice' | 'notices'>(
+    'myExams'
+  );
+  const [publicVerifyParams, setPublicVerifyParams] = useState<{
+    submissionId: string;
+    code: string;
+  } | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const params = new URLSearchParams(window.location.search);
+    const verifyId = params.get('verify')?.trim();
+    if (!verifyId) return null;
+    return {
+      submissionId: verifyId,
+      code: params.get('code')?.trim() || '',
+    };
+  });
 
   // Active exam session state (persisted in sessionStorage for refresh resilience)
   const [activeExamSession, setActiveExamSession] = useState<{
@@ -119,9 +140,11 @@ export default function App() {
     setAuthenticatedUser(null);
     setInitialGeneratedCreds(null);
     setPasswordVault({});
+    setDepartmentSubjects([]);
     setDb(null);
     setAdminTab('overview');
     setTeacherTab('overview');
+    setStudentTab('myExams');
     fetchAuthStatus();
   }, [fetchAuthStatus]);
 
@@ -133,15 +156,21 @@ export default function App() {
       setServerOffsetMs(data.serverTime - Date.now());
       setAuthenticatedUser(data.currentUser);
       setPasswordVault(data.passwordVault || {});
+      setDepartmentSubjects(data.departmentSubjects || data.subjects || []);
       setDb({
         academicYears: data.academicYears,
         departments: data.departments,
+        stages: data.stages || [],
+        sections: data.sections || [],
         subjects: data.subjects,
         users: data.users,
         questions: data.questions,
         exams: data.exams,
         submissions: data.submissions,
         auditLogs: data.auditLogs,
+        institutionSettings: data.institutionSettings,
+        attendanceRecords: data.attendanceRecords || [],
+        announcements: data.announcements || [],
       });
 
       // Restore active exam session if student refreshed mid-exam
@@ -170,6 +199,33 @@ export default function App() {
     }
   }, [handleSignOut]);
 
+  const refreshBootstrapSilently = useCallback(async () => {
+    try {
+      const data = await apiClient.bootstrap();
+      setServerOffsetMs(data.serverTime - Date.now());
+      setAuthenticatedUser(data.currentUser);
+      setPasswordVault(data.passwordVault || {});
+      setDepartmentSubjects(data.departmentSubjects || data.subjects || []);
+      setDb({
+        academicYears: data.academicYears,
+        departments: data.departments,
+        stages: data.stages || [],
+        sections: data.sections || [],
+        subjects: data.subjects,
+        users: data.users,
+        questions: data.questions,
+        exams: data.exams,
+        submissions: data.submissions,
+        auditLogs: data.auditLogs,
+        institutionSettings: data.institutionSettings,
+        attendanceRecords: data.attendanceRecords || [],
+        announcements: data.announcements || [],
+      });
+    } catch {
+      // silent background poll; keep existing state intact
+    }
+  }, []);
+
   useEffect(() => {
     if (authenticatedUser) {
       loadBootstrap();
@@ -182,11 +238,11 @@ export default function App() {
     return db.users.find((u) => u.id === authenticatedUser.id) || authenticatedUser;
   }, [authenticatedUser, db]);
 
-  const handleStartExam = async (exam: Exam) => {
+  const handleStartExam = async (exam: Exam, accessPin?: string) => {
     if (!currentUser) return;
     setErrorMsg(null);
     try {
-      const res = await apiClient.startAttempt(exam.id);
+      const res = await apiClient.startAttempt(exam.id, accessPin);
       setServerOffsetMs(res.serverTime - Date.now());
       sessionStorage.setItem('zanst_active_attempt_id', res.submission.id);
       setDb((prev) => {
@@ -210,6 +266,25 @@ export default function App() {
       setErrorMsg((err as Error).message);
     }
   };
+
+  if (publicVerifyParams) {
+    return (
+      <PublicVerifyPage
+        submissionId={publicVerifyParams.submissionId}
+        initialCode={publicVerifyParams.code}
+        lang={lang}
+        onLangChange={setLang}
+        t={t}
+        dir={dir}
+        onBackToApp={() => {
+          if (typeof window !== 'undefined') {
+            window.history.replaceState({}, '', window.location.pathname);
+          }
+          setPublicVerifyParams(null);
+        }}
+      />
+    );
+  }
 
   if (authLoading || (authenticatedUser && loading && !db)) {
     return (
@@ -335,6 +410,7 @@ export default function App() {
     activeRole === 'admin'
       ? [
           { id: 'overview', label: t.nav.overview },
+          { id: 'analytics', label: t.nav.analytics },
           { id: 'academic', label: t.nav.academic },
           ...(isMainAdmin
             ? [
@@ -348,46 +424,74 @@ export default function App() {
       : activeRole === 'teacher'
         ? [
             { id: 'overview', label: t.nav.overview },
+            { id: 'analytics', label: t.nav.analytics },
             { id: 'questionBank', label: t.nav.questionBank },
             { id: 'exams', label: t.nav.exams },
+            { id: 'proctoring', label: t.nav.proctoring },
             { id: 'grading', label: t.nav.grading },
+            { id: 'attendance', label: t.wave2.attendanceNav },
+            { id: 'announcements', label: t.wave2.announcementsNav },
           ]
         : [
             { id: 'myExams', label: t.nav.myExams },
             { id: 'results', label: t.nav.results },
+            { id: 'practice', label: t.wave2.practiceNav },
+            { id: 'notices', label: t.wave2.announcementsNav },
           ];
 
+  const activeDepartmentName = db.departments.find((d) => d.id === currentUser.departmentId)?.name;
+  const activeStageName = (db.stages || []).find((st) => st.id === currentUser.stageId)?.name;
+  const activeSectionName = (db.sections || []).find((sc) => sc.id === currentUser.sectionId)?.name;
+
+  const effectiveBrandName = db.institutionSettings?.institutionName?.trim() || t.brand;
+  const effectiveBrandSubtitle =
+    db.institutionSettings?.institutionSubtitle?.trim() || t.brandSubtitle;
+
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900">
+    <div className="min-h-screen bg-[#F4F8FF] text-slate-900">
       {/* 3-Zone Top Bar Contract */}
-      <header className="no-print border-b border-slate-200 bg-white">
-        <div className="mx-auto flex max-w-7xl items-center justify-between gap-8 px-4 py-3.5 sm:px-6">
+      <header className="no-print border-b border-sky-200/80 bg-white/95 backdrop-blur-xs">
+        <div className="mx-auto flex max-w-7xl items-center justify-between gap-4 px-4 py-3.5 sm:px-6">
           {/* Zone 1: Single-line Brand Wordmark */}
           <a
             href="#top"
             onClick={(e) => e.preventDefault()}
-            className="inline-flex items-center gap-2 text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-2.5 text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
           >
-            <GraduationCap className="h-5 w-5 text-blue-700" />
-            <span>{t.brand}</span>
+            {db.institutionSettings?.institutionLogoUrl ? (
+              <img
+                src={db.institutionSettings.institutionLogoUrl}
+                alt=""
+                className="h-8 w-8 rounded-lg border border-sky-200 bg-white object-contain p-0.5"
+              />
+            ) : (
+              <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-sky-200 bg-sky-50 text-sky-700">
+                <GraduationCap className="h-5 w-5" />
+              </span>
+            )}
+            <span>{effectiveBrandName}</span>
           </a>
 
           {/* Zone 2: Concise single-line navigation links */}
-          <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600">
+          <nav className="hidden md:flex items-center gap-1.5 text-sm font-medium text-slate-600 overflow-x-auto">
             {navItems.map((item) => {
               const isActive =
                 (activeRole === 'admin' && adminTab === item.id) ||
                 (activeRole === 'teacher' && teacherTab === item.id) ||
-                activeRole === 'student';
+                (activeRole === 'student' && studentTab === item.id);
               return (
                 <button
                   key={item.id}
                   onClick={() => {
                     if (activeRole === 'admin') setAdminTab(item.id);
                     if (activeRole === 'teacher') setTeacherTab(item.id);
+                    if (activeRole === 'student')
+                      setStudentTab(item.id as 'myExams' | 'results' | 'practice' | 'notices');
                   }}
-                  className={`whitespace-nowrap shrink-0 transition-colors hover:text-slate-900 ${
-                    isActive ? 'text-blue-700 font-semibold' : ''
+                  className={`whitespace-nowrap shrink-0 rounded-lg px-3 py-1.5 transition-colors ${
+                    isActive
+                      ? 'border border-sky-200 bg-sky-50 text-sky-800 font-semibold'
+                      : 'hover:bg-sky-50/50 hover:text-slate-900'
                   }`}
                 >
                   {item.label}
@@ -396,11 +500,17 @@ export default function App() {
             })}
           </nav>
 
-          {/* Zone 3: Sign Out Primary Action */}
-          <div className="flex items-center gap-3 shrink-0">
+          {/* Zone 3: PWA Install & Sign Out Primary Action */}
+          <div className="flex items-center gap-2 shrink-0">
+            <PWAInstallButton
+              label={t.enhancements.installAppBtn}
+              modalTitle={t.enhancements.installAppTitle}
+              iosSteps={t.enhancements.installAppIosSteps}
+              closeLabel={t.common.close}
+            />
             <button
               onClick={handleSignOut}
-              className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-slate-800 whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-indigo-700 whitespace-nowrap shrink-0 transition-colors"
             >
               <LogOut className="h-4 w-4" />
               <span>{t.auth.signOutBtn}</span>
@@ -410,21 +520,26 @@ export default function App() {
       </header>
 
       {/* Main Content */}
-      <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6 space-y-6">
+      <main className="mx-auto max-w-7xl px-4 py-6 pb-20 md:pb-6 sm:px-6 space-y-6">
         {/* Authenticated Account Info & Language Switcher */}
-        <section className="no-print flex flex-col gap-4 rounded-xl border border-slate-200 bg-white p-4 lg:flex-row lg:items-center lg:justify-between">
+        <section className="no-print flex flex-col gap-4 rounded-xl border border-sky-200/80 bg-gradient-to-l from-sky-50/80 via-white to-indigo-50/70 p-4 lg:flex-row lg:items-center lg:justify-between">
           <div>
-            <h1 className="text-base font-semibold text-slate-900">{t.brandSubtitle}</h1>
-            <p className="text-xs text-slate-500 mt-0.5">
+            <h1 className="text-base font-bold text-slate-900">{effectiveBrandSubtitle}</h1>
+            <p className="text-xs text-slate-600 mt-1">
               {t.activeProfile}:{' '}
-              <span className="font-medium text-slate-800">{currentUser.fullName}</span>{' '}
+              <span className="font-semibold text-slate-900">{currentUser.fullName}</span>{' '}
               <span aria-hidden="true">·</span>{' '}
-              <span dir="ltr" className="font-mono text-slate-700">
+              <span dir="ltr" className="font-mono text-sky-800 font-medium">
                 @{currentUser.username}
               </span>{' '}
               <span aria-hidden="true">·</span>{' '}
-              {isMainAdmin ? t.roles.mainAdmin : t.roles[currentUser.role]}
+              <span className="font-medium text-indigo-800">
+                {isMainAdmin ? t.roles.mainAdmin : t.roles[currentUser.role]}
+              </span>
               {currentUser.studentCode ? ` · ${currentUser.studentCode}` : ''}
+              {activeDepartmentName ? ` · ${activeDepartmentName}` : ''}
+              {activeStageName ? ` · ${activeStageName}` : ''}
+              {activeSectionName ? ` · ${activeSectionName}` : ''}
             </p>
           </div>
 
@@ -435,15 +550,15 @@ export default function App() {
               onChange={setPrintSettings}
             />
             {/* Localization Switcher (Kurdish Sorani / Badini / Arabic / English) */}
-            <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1">
+            <div className="flex items-center gap-1 rounded-lg border border-sky-200/80 bg-white/80 p-1">
               {LANGUAGES.map((l) => (
                 <button
                   key={l.code}
                   onClick={() => setLang(l.code)}
                   className={`rounded-md px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
                     lang === l.code
-                      ? 'bg-white text-blue-700 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
+                      ? 'bg-sky-600 text-white shadow-xs'
+                      : 'text-slate-600 hover:bg-sky-50 hover:text-slate-900'
                   }`}
                 >
                   {l.label}
@@ -470,12 +585,20 @@ export default function App() {
             onTabChange={setAdminTab}
             academicYears={db.academicYears}
             departments={db.departments}
+            stages={db.stages || []}
+            sections={db.sections || []}
             subjects={db.subjects}
             users={db.users}
+            questions={db.questions}
+            exams={db.exams}
+            submissions={db.submissions}
             passwordVault={passwordVault}
             initialGeneratedCredentials={initialGeneratedCreds}
             onClearInitialGeneratedCredentials={() => setInitialGeneratedCreds(null)}
             auditLogs={db.auditLogs}
+            institutionSettings={db.institutionSettings}
+            attendanceRecords={db.attendanceRecords || []}
+            announcements={db.announcements || []}
             onDataUpdate={(patch) => {
               if (patch.passwordVault) {
                 setPasswordVault(patch.passwordVault);
@@ -489,15 +612,26 @@ export default function App() {
         {activeRole === 'teacher' && (
           <TeacherDashboard
             t={t}
+            dir={dir}
+            printSettings={printSettings}
+            onPrintSettingsChange={setPrintSettings}
             currentUser={currentUser}
             activeTab={teacherTab}
             onTabChange={setTeacherTab}
             departments={db.departments}
+            stages={db.stages || []}
+            sections={db.sections || []}
             subjects={db.subjects}
+            departmentSubjects={departmentSubjects}
             users={db.users}
             questions={db.questions}
             exams={db.exams}
             submissions={db.submissions}
+            institutionSettings={db.institutionSettings}
+            attendanceRecords={db.attendanceRecords || []}
+            announcements={db.announcements || []}
+            serverTimeOffsetMs={serverOffsetMs}
+            onRefreshLive={refreshBootstrapSilently}
             onDataUpdate={(patch) => setDb((prev) => (prev ? { ...prev, ...patch } : prev))}
           />
         )}
@@ -505,15 +639,63 @@ export default function App() {
         {activeRole === 'student' && (
           <StudentDashboard
             t={t}
+            dir={dir}
+            activeTab={studentTab}
+            onTabChange={(next) =>
+              setStudentTab(next as 'myExams' | 'results' | 'practice' | 'notices')
+            }
             currentUser={currentUser}
+            departments={db.departments}
+            stages={db.stages || []}
+            sections={db.sections || []}
             subjects={db.subjects}
             exams={db.exams}
             questions={db.questions}
             submissions={db.submissions}
+            attendanceRecords={db.attendanceRecords || []}
+            announcements={db.announcements || []}
+            institutionSettings={db.institutionSettings}
             onStartExam={handleStartExam}
+            onDataUpdate={(patch) => setDb((prev) => (prev ? { ...prev, ...patch } : prev))}
           />
         )}
       </main>
+
+      {/* Mobile Bottom Navigation Bar */}
+      <nav
+        aria-label="Mobile Navigation"
+        className="md:hidden no-print fixed bottom-0 inset-x-0 z-40 border-t border-sky-200 bg-white/95 backdrop-blur-xs"
+      >
+        <div className="flex items-center gap-1 overflow-x-auto px-2 py-2">
+          {navItems.map((item) => {
+            const isActive =
+              (activeRole === 'admin' && adminTab === item.id) ||
+              (activeRole === 'teacher' && teacherTab === item.id) ||
+              (activeRole === 'student' && studentTab === item.id);
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  if (activeRole === 'admin') setAdminTab(item.id);
+                  if (activeRole === 'teacher') setTeacherTab(item.id);
+                  if (activeRole === 'student')
+                    setStudentTab(item.id as 'myExams' | 'results' | 'practice' | 'notices');
+                }}
+                className={`whitespace-nowrap shrink-0 rounded-lg px-3 py-2 text-xs font-semibold transition-colors ${
+                  isActive
+                    ? 'bg-sky-600 text-white shadow-xs'
+                    : 'text-slate-600 hover:bg-sky-50 hover:text-slate-900'
+                }`}
+              >
+                {item.label}
+              </button>
+            );
+          })}
+        </div>
+      </nav>
+
+      <OfflineIndicator message={t.enhancements.offlineNotice} />
     </div>
   );
 }

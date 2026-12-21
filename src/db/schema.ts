@@ -12,9 +12,12 @@ import type {
   AssessmentType,
   DifficultyLevel,
   Exam,
+  GradeAppeal,
+  InstitutionLevel,
   ManualQuestionGrade,
   MatchingPair,
   PoolConfig,
+  ProctorWarning,
   QuestionOption,
   QuestionType,
   RubricCriterion,
@@ -38,6 +41,23 @@ export const departments = pgTable('departments', {
   name: text('name').notNull(),
   code: text('code').notNull(),
   headName: text('head_name').notNull(),
+  institutionLevel: text('institution_level').$type<InstitutionLevel>(),
+});
+
+export const stages = pgTable('stages', {
+  id: text('id').primaryKey(),
+  name: text('name').notNull(),
+  code: text('code').notNull(),
+  departmentId: text('department_id').notNull(),
+  orderIndex: integer('order_index').notNull().default(1),
+});
+
+export const sections = pgTable('sections', {
+  id: text('id').primaryKey(),
+  name: text('name').notNull(),
+  code: text('code').notNull(),
+  departmentId: text('department_id').notNull(),
+  stageId: text('stage_id').notNull(),
 });
 
 export const subjects = pgTable('subjects', {
@@ -45,6 +65,7 @@ export const subjects = pgTable('subjects', {
   name: text('name').notNull(),
   code: text('code').notNull(),
   departmentId: text('department_id').notNull(),
+  stageId: text('stage_id'),
   academicYearId: text('academic_year_id').notNull(),
 });
 
@@ -57,8 +78,12 @@ export const users = pgTable('users', {
   role: text('role').$type<UserRole>().notNull(),
   isMainAdmin: boolean('is_main_admin').notNull().default(false),
   departmentId: text('department_id'),
+  stageId: text('stage_id'),
+  sectionId: text('section_id'),
   academicYearId: text('academic_year_id'),
   assignedSubjectIds: jsonb('assigned_subject_ids').$type<string[]>(),
+  assignedStageIds: jsonb('assigned_stage_ids').$type<string[]>(),
+  assignedSectionIds: jsonb('assigned_section_ids').$type<string[]>(),
   studentCode: text('student_code'),
   status: text('status').$type<'active' | 'suspended'>().notNull().default('active'),
   passwordHash: text('password_hash'),
@@ -82,6 +107,7 @@ export const questions = pgTable('questions', {
   matchingPairs: jsonb('matching_pairs').$type<MatchingPair[]>(),
   rubric: jsonb('rubric').$type<RubricCriterion[]>(),
   explanation: text('explanation'),
+  tags: jsonb('tags').$type<string[]>(),
   createdAt: text('created_at').notNull(),
 });
 
@@ -92,6 +118,8 @@ export const exams = pgTable('exams', {
   assessmentType: text('assessment_type').$type<AssessmentType>().notNull().default('exam'),
   subjectId: text('subject_id').notNull(),
   departmentId: text('department_id').notNull().default(''),
+  targetStageId: text('target_stage_id'),
+  targetSectionIds: jsonb('target_section_ids').$type<string[]>().default([]),
   academicYearId: text('academic_year_id').notNull().default(''),
   teacherId: text('teacher_id').notNull(),
   durationMinutes: integer('duration_minutes').notNull(),
@@ -106,8 +134,12 @@ export const exams = pgTable('exams', {
   selectionMode: text('selection_mode').$type<Exam['selectionMode']>().notNull().default('fixed'),
   questionIds: jsonb('question_ids').$type<string[]>().notNull().default([]),
   poolConfig: jsonb('pool_config').$type<PoolConfig>(),
+  blueprintTags: jsonb('blueprint_tags').$type<string[]>(),
+  curvePoints: doublePrecision('curve_points').notNull().default(0),
   resultsReleased: boolean('results_released').notNull().default(false),
   status: text('status').$type<Exam['status']>().notNull().default('published'),
+  accessPin: text('access_pin'),
+  requireFullscreen: boolean('require_fullscreen').notNull().default(false),
   createdAt: text('created_at').notNull(),
 });
 
@@ -133,7 +165,15 @@ export const submissions = pgTable('submissions', {
   percentage: doublePrecision('percentage').notNull().default(0),
   passed: boolean('passed').notNull().default(false),
   manualGrades: jsonb('manual_grades').$type<Record<string, ManualQuestionGrade>>().notNull().default({}),
+  proctorWarnings: jsonb('proctor_warnings').$type<ProctorWarning[]>(),
+  appeal: jsonb('appeal').$type<GradeAppeal>(),
+  isPaperEntry: boolean('is_paper_entry').notNull().default(false),
   autoSubmittedReason: text('auto_submitted_reason').$type<Submission['autoSubmittedReason']>(),
+});
+
+export const appMeta = pgTable('app_meta', {
+  id: text('id').primaryKey(),
+  value: jsonb('value').$type<Record<string, unknown>>().notNull().default({}),
 });
 
 export const auditLogs = pgTable('audit_logs', {

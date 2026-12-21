@@ -1,34 +1,46 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  BellRing,
+  BookOpen,
+  Calculator,
   Check,
   ChevronLeft,
   ChevronRight,
+  Clock,
   Cloud,
   CloudOff,
   Flag,
+  Keyboard,
   LayoutGrid,
   List,
   Lock,
+  Maximize2,
+  PauseCircle,
   RefreshCw,
   Send,
   ShieldAlert,
+  StickyNote,
   Volume2,
   VolumeX,
+  Wifi,
   WifiOff,
   X,
 } from 'lucide-react';
 import { TranslationDict } from '../i18n/translations';
 import { apiClient } from '../lib/apiClient';
 import {
+  playCriticalOneMinuteAlarm,
   playFiveMinuteChime,
   playSubtleTick,
   unlockAudioContext,
 } from '../lib/audioAlert';
 import { shuffleArray } from '../lib/gradingEngine';
+import { connectProctorWebSocket, type ProctorConnectionMode } from '../lib/proctorSocket';
 import {
   AuditLog,
   Exam,
+  ProctorWarning,
   Question,
   StudentAnswer,
   Submission,
@@ -36,6 +48,7 @@ import {
 } from '../types/schema';
 import { DiagramImage } from './DiagramImage';
 import { RichTextMath } from './RichTextMath';
+import { ScientificCalculator } from './ScientificCalculator';
 
 interface ExamRoomProps {
   t: TranslationDict;
@@ -110,18 +123,101 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
       return true;
     }
   });
-  const [fiveMinNotice, setFiveMinNotice] = useState(false);
+  const [alarmToastMsg, setAlarmToastMsg] = useState<string | null>(null);
+  const [warningDismissed, setWarningDismissed] = useState(false);
+  const [expiresAtIso, setExpiresAtIso] = useState<string>(initialSubmission.expiresAt);
+  const [liveOffsetMs, setLiveOffsetMs] = useState<number>(serverTimeOffsetMs);
+  const [timeExtendedToast, setTimeExtendedToast] = useState<number | null>(null);
+  const [activeProctorWarning, setActiveProctorWarning] = useState<ProctorWarning | null>(null);
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(() =>
+    typeof document !== 'undefined' ? Boolean(document.fullscreenElement) : true
+  );
+  const [isPaused, setIsPaused] = useState<boolean>(() => Boolean(initialSubmission.isPaused));
+  const [wsConnected, setWsConnected] = useState<boolean>(false);
+  const [wsMode, setWsMode] = useState<ProctorConnectionMode>('disconnected');
+  const [showCalculator, setShowCalculator] = useState<boolean>(false);
+  const [showScratchpad, setShowScratchpad] = useState<boolean>(false);
+  const [showA11yModal, setShowA11yModal] = useState<boolean>(false);
+  const [highContrast, setHighContrast] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('zanst_exam_contrast') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [fontScale, setFontScale] = useState<'sm' | 'md' | 'lg' | 'xl'>(() => {
+    try {
+      const saved = localStorage.getItem('zanst_exam_font_size');
+      if (saved === 'sm' || saved === 'md' || saved === 'lg' || saved === 'xl') return saved;
+    } catch {
+      // ignore
+    }
+    return 'md';
+  });
+  const scratchpadKey = `zanst_exam_scratchpad_${initialSubmission.id}`;
+  const [scratchpadText, setScratchpadText] = useState<string>(() => {
+    try {
+      return localStorage.getItem(`zanst_exam_scratchpad_${initialSubmission.id}`) || '';
+    } catch {
+      return '';
+    }
+  });
 
   const answersRef = useRef(answers);
   const flaggedRef = useRef(flaggedIds);
   const violationsRef = useRef(violations);
+  const expiresAtRef = useRef(expiresAtIso);
   const submittedDoneRef = useRef(false);
   const lastViolationMsRef = useRef(0);
   const fiveMinAlertTriggeredRef = useRef(false);
+  const oneMinAlertTriggeredRef = useRef(false);
+  const hasEnteredFullscreenRef = useRef(false);
+  const seenWarningIdsRef = useRef<Set<string>>(
+    new Set((initialSubmission.proctorWarnings || []).map((w) => w.id))
+  );
 
   answersRef.current = answers;
   flaggedRef.current = flaggedIds;
   violationsRef.current = violations;
+  expiresAtRef.current = expiresAtIso;
+
+  useEffect(() => {
+    setExpiresAtIso(initialSubmission.expiresAt);
+    setIsPaused(Boolean(initialSubmission.isPaused));
+  }, [initialSubmission.id, initialSubmission.expiresAt, initialSubmission.isPaused]);
+
+  useEffect(() => {
+    setLiveOffsetMs(serverTimeOffsetMs);
+  }, [serverTimeOffsetMs]);
+
+  // Persist scratchpad & accessibility preferences locally
+  useEffect(() => {
+    try {
+      localStorage.setItem(scratchpadKey, scratchpadText);
+    } catch {
+      // ignore
+    }
+  }, [scratchpadKey, scratchpadText]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('zanst_exam_contrast', String(highContrast));
+      localStorage.setItem('zanst_exam_font_size', fontScale);
+    } catch {
+      // ignore
+    }
+  }, [highContrast, fontScale]);
+
+  // Unlock browser Web Audio on the student's first pointer or keyboard gesture
+  useEffect(() => {
+    const unlock = () => unlockAudioContext();
+    window.addEventListener('pointerdown', unlock, { once: true });
+    window.addEventListener('keydown', unlock, { once: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlock);
+      window.removeEventListener('keydown', unlock);
+    };
+  }, []);
 
   const questionMap = useMemo(() => new Map(questions.map((q) => [q.id, q])), [questions]);
   const orderedQuestions = useMemo(
@@ -210,17 +306,54 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
         flaggedQuestionIds: flaggedRef.current,
         violations: violationsRef.current,
       });
+      const updatedOffset = res.serverTime - Date.now();
+      setLiveOffsetMs(updatedOffset);
       if (res.submission.status !== 'in_progress') {
         submittedDoneRef.current = true;
         localStorage.removeItem(draftKey);
-        onCompleted(res.submission, res.auditLogs);
+        if (res.submission.autoSubmittedReason === 'teacher_forced') {
+          setAutoSubmittedNotice(t.enhancements.teacherForcedNotice);
+          setTimeout(() => onCompleted(res.submission, res.auditLogs), 1800);
+        } else {
+          onCompleted(res.submission, res.auditLogs);
+        }
         return;
+      }
+      const incomingWarnings = res.submission.proctorWarnings || [];
+      const freshWarnings = incomingWarnings.filter(
+        (w) => !seenWarningIdsRef.current.has(w.id)
+      );
+      if (freshWarnings.length > 0) {
+        freshWarnings.forEach((w) => seenWarningIdsRef.current.add(w.id));
+        setActiveProctorWarning(freshWarnings[freshWarnings.length - 1]);
+        if (soundEnabled) {
+          playFiveMinuteChime();
+        }
+      }
+      setIsPaused(Boolean(res.submission.isPaused));
+      const nextExpiryMs = new Date(res.submission.expiresAt).getTime();
+      const prevExpiryMs = new Date(expiresAtRef.current).getTime();
+      if (!Number.isNaN(nextExpiryMs) && nextExpiryMs > prevExpiryMs + 1000) {
+        const addedMinutes = Math.max(1, Math.round((nextExpiryMs - prevExpiryMs) / 60_000));
+        expiresAtRef.current = res.submission.expiresAt;
+        setExpiresAtIso(res.submission.expiresAt);
+        setTimeExtendedToast(addedMinutes);
+        const remAfterExt = Math.floor((nextExpiryMs - res.serverTime) / 1000);
+        if (remAfterExt > 300) {
+          fiveMinAlertTriggeredRef.current = false;
+          oneMinAlertTriggeredRef.current = false;
+          setWarningDismissed(false);
+          setAlarmToastMsg(null);
+        } else if (remAfterExt > 60) {
+          oneMinAlertTriggeredRef.current = false;
+          setWarningDismissed(false);
+        }
       }
       setSyncState('synced');
     } catch {
       setSyncState('offline');
     }
-  }, [initialSubmission.id, simulatedOffline, draftKey, onCompleted]);
+  }, [initialSubmission.id, simulatedOffline, draftKey, onCompleted, soundEnabled, t.enhancements.teacherForcedNotice]);
 
   // Debounced sync when answers/flags/violations change
   useEffect(() => {
@@ -231,6 +364,16 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
     return () => clearTimeout(timer);
   }, [answers, flaggedIds, violations, persistLocal, syncNow]);
 
+  // Periodic heartbeat sync so live proctor warnings, forced submits, and extensions arrive fast
+  useEffect(() => {
+    const heartbeat = setInterval(() => {
+      if (!submittedDoneRef.current && !simulatedOffline && navigator.onLine) {
+        syncNow();
+      }
+    }, 8_000);
+    return () => clearInterval(heartbeat);
+  }, [simulatedOffline, syncNow]);
+
   // Re-sync immediately when coming back online
   useEffect(() => {
     const onOnline = () => {
@@ -240,20 +383,109 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
     return () => window.removeEventListener('online', onOnline);
   }, [simulatedOffline, syncNow]);
 
-  // Server-synchronized countdown timer
-  const expiresAtMs = useMemo(
-    () => new Date(initialSubmission.expiresAt).getTime(),
-    [initialSubmission.expiresAt]
-  );
+  // Real-time WebSocket proctoring channel for instant pause, resume, warnings, extensions, force-submit
+  useEffect(() => {
+    const disconnect = connectProctorWebSocket(
+      (event) => {
+        if (event.type !== 'student:proctor_command') return;
+        const cmdSub = event.submission;
+        if (!cmdSub || cmdSub.id !== initialSubmission.id) return;
+
+        if (event.command === 'pause') {
+          setIsPaused(true);
+          return;
+        }
+        if (event.command === 'resume') {
+          setIsPaused(false);
+          if (cmdSub.expiresAt) {
+            expiresAtRef.current = cmdSub.expiresAt;
+            setExpiresAtIso(cmdSub.expiresAt);
+          }
+          return;
+        }
+        if (event.command === 'warn') {
+          const latestWarn = cmdSub.proctorWarnings?.[cmdSub.proctorWarnings.length - 1];
+          const warnObj = latestWarn || (event.warningMessage
+            ? {
+                id: `w-live-${event.serverTime}`,
+                message: event.warningMessage,
+                sentAt: new Date(event.serverTime).toISOString(),
+                senderName: 'Proctor',
+              }
+            : null);
+          if (warnObj && !seenWarningIdsRef.current.has(warnObj.id)) {
+            seenWarningIdsRef.current.add(warnObj.id);
+            setActiveProctorWarning(warnObj);
+            if (soundEnabled) playFiveMinuteChime();
+          }
+          return;
+        }
+        if (event.command === 'extend' && cmdSub.expiresAt) {
+          const prevExpiryMs = new Date(expiresAtRef.current).getTime();
+          const nextExpiryMs = new Date(cmdSub.expiresAt).getTime();
+          expiresAtRef.current = cmdSub.expiresAt;
+          setExpiresAtIso(cmdSub.expiresAt);
+          const added =
+            event.extraMinutes ||
+            Math.max(1, Math.round((nextExpiryMs - prevExpiryMs) / 60_000));
+          setTimeExtendedToast(added);
+          const remAfterExt = Math.floor((nextExpiryMs - (Date.now() + liveOffsetMs)) / 1000);
+          if (remAfterExt > 300) {
+            fiveMinAlertTriggeredRef.current = false;
+            oneMinAlertTriggeredRef.current = false;
+            setWarningDismissed(false);
+            setAlarmToastMsg(null);
+          } else if (remAfterExt > 60) {
+            oneMinAlertTriggeredRef.current = false;
+            setWarningDismissed(false);
+          }
+          return;
+        }
+        if (event.command === 'force_submit') {
+          if (!submittedDoneRef.current) {
+            submittedDoneRef.current = true;
+            localStorage.removeItem(draftKey);
+            setAutoSubmittedNotice(
+              cmdSub.autoSubmittedReason === 'max_violations'
+                ? t.examRoom.autoSubmittedViolations
+                : t.enhancements.teacherForcedNotice
+            );
+            setTimeout(() => onCompleted(cmdSub), 1600);
+          }
+        }
+      },
+      setWsConnected,
+      setWsMode
+    );
+    return disconnect;
+  }, [
+    initialSubmission.id,
+    draftKey,
+    liveOffsetMs,
+    onCompleted,
+    soundEnabled,
+    t.enhancements.teacherForcedNotice,
+    t.examRoom.autoSubmittedViolations,
+  ]);
+
+  // Server-synchronized countdown timer (frozen while proctor-paused)
+  const expiresAtMs = useMemo(() => new Date(expiresAtIso).getTime(), [expiresAtIso]);
 
   const computeRemaining = useCallback(() => {
-    const approxServerNow = Date.now() + serverTimeOffsetMs;
+    const approxServerNow = Date.now() + liveOffsetMs;
     return Math.max(0, Math.floor((expiresAtMs - approxServerNow) / 1000));
-  }, [expiresAtMs, serverTimeOffsetMs]);
+  }, [expiresAtMs, liveOffsetMs]);
 
   const [secondsLeft, setSecondsLeft] = useState<number>(() => computeRemaining());
 
   useEffect(() => {
+    if (!isPaused) {
+      setSecondsLeft(computeRemaining());
+    }
+  }, [computeRemaining, isPaused]);
+
+  useEffect(() => {
+    if (isPaused) return;
     if (computeRemaining() <= 0 && !submittedDoneRef.current) {
       handleFinalSubmit('time_expired');
       return;
@@ -267,31 +499,66 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
       }
     }, 1000);
     return () => clearInterval(interval);
-  }, [computeRemaining, handleFinalSubmit]);
+  }, [computeRemaining, handleFinalSubmit, isPaused]);
 
-  // Final 5-minute optional audio alert & subtle per-second tick
+  // Final 5-minute & 1-minute audio/visual countdown warning alarm
   useEffect(() => {
-    if (submittedDoneRef.current || secondsLeft <= 0 || secondsLeft > 300) {
+    if (isPaused || submittedDoneRef.current || secondsLeft <= 0) {
+      return;
+    }
+    if (secondsLeft > 300) {
+      fiveMinAlertTriggeredRef.current = false;
+      oneMinAlertTriggeredRef.current = false;
       return;
     }
     if (!fiveMinAlertTriggeredRef.current) {
       fiveMinAlertTriggeredRef.current = true;
-      setFiveMinNotice(true);
+      setWarningDismissed(false);
+      if (secondsLeft <= 60) {
+        oneMinAlertTriggeredRef.current = true;
+        setAlarmToastMsg(t.examRoom.finalOneMinuteAlert);
+        if (soundEnabled) {
+          playCriticalOneMinuteAlarm();
+        }
+      } else {
+        setAlarmToastMsg(t.examRoom.finalFiveMinutesAlert);
+        if (soundEnabled) {
+          playFiveMinuteChime();
+        }
+      }
+      return;
+    }
+    if (secondsLeft <= 60 && !oneMinAlertTriggeredRef.current) {
+      oneMinAlertTriggeredRef.current = true;
+      setWarningDismissed(false);
+      setAlarmToastMsg(t.examRoom.finalOneMinuteAlert);
       if (soundEnabled) {
-        playFiveMinuteChime();
+        playCriticalOneMinuteAlarm();
       }
       return;
     }
     if (soundEnabled) {
       playSubtleTick(secondsLeft <= 60);
     }
-  }, [secondsLeft, soundEnabled]);
+  }, [
+    isPaused,
+    secondsLeft,
+    soundEnabled,
+    t.examRoom.finalFiveMinutesAlert,
+    t.examRoom.finalOneMinuteAlert,
+  ]);
 
   useEffect(() => {
-    if (!fiveMinNotice) return;
-    const hideTimer = setTimeout(() => setFiveMinNotice(false), 4500);
+    if (!alarmToastMsg) return;
+    const hideTimer = setTimeout(() => setAlarmToastMsg(null), 6000);
     return () => clearTimeout(hideTimer);
-  }, [fiveMinNotice]);
+  }, [alarmToastMsg]);
+
+  useEffect(() => {
+    if (timeExtendedToast === null) return;
+    const hideTimer = setTimeout(() => setTimeExtendedToast(null), 6000);
+    return () => clearTimeout(hideTimer);
+  }, [timeExtendedToast]);
 
   const toggleSound = () => {
     const next = !soundEnabled;
@@ -303,8 +570,13 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
     }
     if (next) {
       unlockAudioContext();
-      playSubtleTick(false);
+      playFiveMinuteChime();
     }
+  };
+
+  const handleTestChime = () => {
+    unlockAudioContext();
+    playFiveMinuteChime();
   };
 
   // Focus & Tab-Switch Anti-Cheat Detection
@@ -353,6 +625,47 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
     };
   }, [recordViolation]);
 
+  // Strict Fullscreen Lock enforcement when configured by teacher
+  const requestExamFullscreen = useCallback(() => {
+    try {
+      const el = document.documentElement;
+      if (el.requestFullscreen) {
+        el.requestFullscreen()
+          .then(() => {
+            hasEnteredFullscreenRef.current = true;
+            setIsFullscreen(true);
+          })
+          .catch(() => {});
+      }
+    } catch {
+      // ignore if browser blocks programmatic fullscreen without gesture
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!exam.requireFullscreen) return;
+    requestExamFullscreen();
+
+    const onFsChange = () => {
+      const active = Boolean(document.fullscreenElement);
+      setIsFullscreen(active);
+      if (active) {
+        hasEnteredFullscreenRef.current = true;
+      } else if (hasEnteredFullscreenRef.current && !submittedDoneRef.current) {
+        recordViolation('fullscreen_exit', t.enhancements.fullscreenExitViolation);
+      }
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+    };
+  }, [
+    exam.requireFullscreen,
+    requestExamFullscreen,
+    recordViolation,
+    t.enhancements.fullscreenExitViolation,
+  ]);
+
   // Keyboard shortcut lockdown (Ctrl/Cmd + C/V/X)
   const triggerLockToast = useCallback(() => {
     setLockToast(t.examRoom.lockedActionToast);
@@ -365,11 +678,81 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
       if (mod && ['c', 'v', 'x', 'a'].includes(e.key.toLowerCase())) {
         e.preventDefault();
         triggerLockToast();
+        return;
+      }
+      if (mod || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable) {
+        return;
+      }
+
+      if (e.key === '?') {
+        e.preventDefault();
+        setShowA11yModal((v) => !v);
+        return;
+      }
+      if (e.key === 'Escape') {
+        setShowA11yModal(false);
+        return;
+      }
+      if (e.key.toLowerCase() === 'c') {
+        e.preventDefault();
+        setShowCalculator((v) => !v);
+        return;
+      }
+
+      const activeQ = orderedQuestions[currentIdx];
+      if (!activeQ) return;
+
+      if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+        e.preventDefault();
+        const goNext = dir === 'rtl' ? e.key === 'ArrowLeft' : e.key === 'ArrowRight';
+        setCurrentIdx((idx) =>
+          goNext ? Math.min(orderedQuestions.length - 1, idx + 1) : Math.max(0, idx - 1)
+        );
+        return;
+      }
+      if (e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        setFlaggedIds((prev) =>
+          prev.includes(activeQ.id)
+            ? prev.filter((id) => id !== activeQ.id)
+            : [...prev, activeQ.id]
+        );
+        return;
+      }
+      if (
+        ['1', '2', '3', '4'].includes(e.key) &&
+        (activeQ.type === 'mcq_single' || activeQ.type === 'mcq_multi') &&
+        activeQ.options
+      ) {
+        const optIdx = Number(e.key) - 1;
+        const opt = activeQ.options[optIdx];
+        if (!opt) return;
+        e.preventDefault();
+        setAnswers((prev) => {
+          const cur = prev[activeQ.id]?.selectedOptionIds || [];
+          const nextIds =
+            activeQ.type === 'mcq_single'
+              ? [opt.id]
+              : cur.includes(opt.id)
+                ? cur.filter((x) => x !== opt.id)
+                : [...cur, opt.id];
+          return {
+            ...prev,
+            [activeQ.id]: {
+              ...(prev[activeQ.id] || {}),
+              selectedOptionIds: nextIds,
+              updatedAt: new Date().toISOString(),
+            },
+          };
+        });
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [triggerLockToast]);
+  }, [triggerLockToast, orderedQuestions, currentIdx, dir]);
 
   // Answer Update Helpers
   const updateAnswer = (qId: string, patch: Partial<StudentAnswer>) => {
@@ -410,12 +793,14 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
     return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
   };
 
-  const timerColor =
-    secondsLeft <= 60
-      ? 'text-red-700 bg-red-50 border-red-200'
-      : secondsLeft <= 300
-        ? 'text-amber-700 bg-amber-50 border-amber-200'
-        : 'text-slate-900 bg-slate-100 border-slate-200';
+  const isFiveMinWarning = secondsLeft > 0 && secondsLeft <= 300;
+  const isOneMinCritical = secondsLeft > 0 && secondsLeft <= 60;
+
+  const timerColor = isOneMinCritical
+    ? 'text-red-800 bg-red-50 border-red-300 ring-2 ring-red-400/40'
+    : isFiveMinWarning
+      ? 'text-amber-800 bg-amber-50 border-amber-300 ring-2 ring-amber-400/35'
+      : 'text-slate-900 bg-slate-100 border-slate-200';
 
   const renderQuestionCard = (q: Question, idx: number) => {
     const ans = answers[q.id];
@@ -426,31 +811,10 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
       .map((oid) => q.options?.find((o) => o.id === oid))
       .filter((o): o is NonNullable<typeof o> => Boolean(o));
 
-    return (
-      <div
-        key={q.id}
-        className="rounded-xl border border-slate-200 bg-white p-6 space-y-5"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
-          <div className="text-xs text-slate-500 tabular-nums">
-            <span className="font-semibold text-slate-900">#{idx + 1}</span>{' '}
-            <span aria-hidden="true">·</span> {t.questionTypes[q.type]}{' '}
-            <span aria-hidden="true">·</span> {q.points} {t.common.points}
-          </div>
-          <button
-            type="button"
-            onClick={() => toggleFlag(q.id)}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-              isFlagged
-                ? 'border-amber-300 bg-amber-50 text-amber-800'
-                : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
-            }`}
-          >
-            <Flag className="h-3.5 w-3.5" />
-            <span>{isFlagged ? t.examRoom.unflag : t.examRoom.flagForReview}</span>
-          </button>
-        </div>
+    const hasPassage = Boolean(q.passage && q.passage.trim());
 
+    const stemAndAnswers = (
+      <div className="space-y-5">
         {/* Question Stem (Lockdown: no text selection) */}
         <div className="exam-lockdown-prompt text-base font-medium leading-relaxed text-slate-900">
           <RichTextMath text={q.stem} />
@@ -597,6 +961,50 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
         )}
       </div>
     );
+
+    return (
+      <div
+        key={q.id}
+        className="rounded-xl border border-slate-200 bg-white p-6 space-y-5"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+          <div className="text-xs text-slate-500 tabular-nums">
+            <span className="font-semibold text-slate-900">#{idx + 1}</span>{' '}
+            <span aria-hidden="true">·</span> {t.questionTypes[q.type]}{' '}
+            <span aria-hidden="true">·</span> {q.points} {t.common.points}
+          </div>
+          <button
+            type="button"
+            onClick={() => toggleFlag(q.id)}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              isFlagged
+                ? 'border-amber-300 bg-amber-50 text-amber-800'
+                : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+            }`}
+          >
+            <Flag className="h-3.5 w-3.5" />
+            <span>{isFlagged ? t.examRoom.unflag : t.examRoom.flagForReview}</span>
+          </button>
+        </div>
+
+        {hasPassage ? (
+          <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+            <div className="lg:col-span-5 rounded-xl border border-slate-200 bg-slate-50 p-4 max-h-96 overflow-y-auto space-y-2">
+              <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wide text-blue-800">
+                <BookOpen className="h-3.5 w-3.5 shrink-0" />
+                <span>{q.passageTitle?.trim() || t.enhancements.readingPassageTitle}</span>
+              </div>
+              <div className="exam-lockdown-prompt text-sm leading-relaxed text-slate-800 whitespace-pre-wrap">
+                <RichTextMath text={q.passage || ''} />
+              </div>
+            </div>
+            <div className="lg:col-span-7">{stemAndAnswers}</div>
+          </div>
+        ) : (
+          stemAndAnswers
+        )}
+      </div>
+    );
   };
 
   const activeQuestion = orderedQuestions[currentIdx];
@@ -619,19 +1027,106 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
         e.preventDefault();
         triggerLockToast();
       }}
-      className="min-h-screen bg-slate-50 text-slate-900 flex flex-col"
+      className={`min-h-screen flex flex-col transition-colors ${
+        highContrast
+          ? 'bg-slate-950 text-white [&_header]:bg-slate-900 [&_header]:border-amber-400 [&_main_.bg-white]:bg-slate-900 [&_main_.bg-white]:text-white [&_main_.border-slate-200]:border-amber-400/70 [&_main_.text-slate-900]:text-white [&_main_.text-slate-700]:text-amber-100 [&_main_.text-slate-600]:text-amber-100 [&_main_.text-slate-500]:text-amber-200'
+          : 'bg-slate-50 text-slate-900'
+      } ${
+        fontScale === 'sm'
+          ? 'text-[13px]'
+          : fontScale === 'lg'
+            ? 'text-[17px]'
+            : fontScale === 'xl'
+              ? 'text-[19px]'
+              : 'text-[15px]'
+      }`}
     >
       {/* Persistent Top Bar */}
       <header className="sticky top-0 z-30 border-b border-slate-200 bg-white px-4 py-3 sm:px-6">
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0">
+          <div className="flex items-center gap-2.5 min-w-0">
             <Lock className="h-4 w-4 text-blue-700 shrink-0" />
             <h1 className="truncate text-sm font-semibold text-slate-900 sm:text-base">
               {exam.title}
             </h1>
+            {(initialSubmission.accommodationAppliedPercent ?? 0) > 0 && (
+              <span className="inline-flex items-center rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800 tabular-nums shrink-0">
+                +{initialSubmission.accommodationAppliedPercent}% {t.enhancements.accommodationBadge}
+              </span>
+            )}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+          <div className="flex flex-wrap items-center gap-2 sm:gap-2.5">
+            {/* Built-in Scientific Calculator */}
+            <button
+              type="button"
+              onClick={() => setShowCalculator((v) => !v)}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                showCalculator
+                  ? 'border-blue-300 bg-blue-50 text-blue-800'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <Calculator className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">{t.enhancements.calculatorBtn}</span>
+            </button>
+
+            {/* Built-in Scratchpad */}
+            <button
+              type="button"
+              onClick={() => setShowScratchpad((v) => !v)}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                showScratchpad
+                  ? 'border-amber-300 bg-amber-50 text-amber-800'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <StickyNote className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">{t.enhancements.scratchpadBtn}</span>
+            </button>
+
+            {/* Accessibility & Keyboard Shortcuts */}
+            <button
+              type="button"
+              onClick={() => setShowA11yModal((v) => !v)}
+              title={t.enhancements.accessibilityBtn}
+              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                showA11yModal || highContrast || fontScale !== 'md'
+                  ? 'border-violet-300 bg-violet-50 text-violet-900'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <Keyboard className="h-3.5 w-3.5" />
+              <span className="hidden lg:inline">{t.enhancements.accessibilityBtn}</span>
+            </button>
+
+            {/* Real-time WS / Polling badge */}
+            <span
+              title={
+                wsConnected
+                  ? t.enhancements.wsLiveBadge
+                  : wsMode === 'polling'
+                    ? t.enhancements.wsPollingBadge
+                    : t.enhancements.wsReconnectingBadge
+              }
+              className={`hidden md:inline-flex items-center gap-1 rounded-lg border px-2 py-1.5 text-[11px] font-medium whitespace-nowrap shrink-0 ${
+                wsConnected
+                  ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                  : wsMode === 'polling'
+                    ? 'border-amber-200 bg-amber-50 text-amber-800'
+                    : 'border-slate-200 bg-slate-50 text-slate-500'
+              }`}
+            >
+              <Wifi className="h-3 w-3" />
+              <span>
+                {wsConnected
+                  ? t.enhancements.wsLiveBadge
+                  : wsMode === 'polling'
+                    ? t.enhancements.wsPollingBadge
+                    : t.enhancements.wsReconnectingBadge}
+              </span>
+            </span>
+
             {/* Sync & Offline Status */}
             <button
               type="button"
@@ -675,36 +1170,59 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
               </span>
             </div>
 
-            {/* Optional Final 5-Min Timer Audio Toggle */}
-            <button
-              type="button"
-              onClick={toggleSound}
-              aria-pressed={soundEnabled}
-              title={soundEnabled ? t.examRoom.soundAlertOn : t.examRoom.soundAlertOff}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
-                soundEnabled
-                  ? secondsLeft <= 300
-                    ? 'border-amber-200 bg-amber-50 text-amber-800'
-                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-                  : 'border-slate-200 bg-slate-50 text-slate-400 hover:text-slate-600'
-              }`}
-            >
-              {soundEnabled ? (
-                <Volume2 className="h-3.5 w-3.5" />
-              ) : (
-                <VolumeX className="h-3.5 w-3.5" />
+            {/* Optional Final 5-Min Timer Audio Toggle + Preview */}
+            <div className="inline-flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={toggleSound}
+                aria-pressed={soundEnabled}
+                title={soundEnabled ? t.examRoom.soundAlertOn : t.examRoom.soundAlertOff}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                  soundEnabled
+                    ? secondsLeft <= 300
+                      ? 'border-amber-200 bg-amber-50 text-amber-800'
+                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                    : 'border-slate-200 bg-slate-50 text-slate-400 hover:text-slate-600'
+                }`}
+              >
+                {soundEnabled ? (
+                  <Volume2 className="h-3.5 w-3.5" />
+                ) : (
+                  <VolumeX className="h-3.5 w-3.5" />
+                )}
+                <span className="hidden sm:inline">
+                  {soundEnabled ? t.examRoom.soundAlertOn : t.examRoom.soundAlertOff}
+                </span>
+              </button>
+              {soundEnabled && (
+                <button
+                  type="button"
+                  onClick={handleTestChime}
+                  title={t.examRoom.testChimeBtn}
+                  aria-label={t.examRoom.testChimeBtn}
+                  className="inline-flex items-center justify-center rounded-lg border border-slate-200 bg-white p-1.5 text-slate-500 hover:bg-slate-50 hover:text-slate-800 transition-colors"
+                >
+                  <BellRing className="h-3.5 w-3.5" />
+                </button>
               )}
-              <span className="hidden sm:inline">
-                {soundEnabled ? t.examRoom.soundAlertOn : t.examRoom.soundAlertOff}
-              </span>
-            </button>
+            </div>
 
             {/* Live Countdown */}
             <div
               dir="ltr"
-              className={`rounded-lg border px-3 py-1.5 font-mono text-sm font-bold tabular-nums whitespace-nowrap shrink-0 ${timerColor}`}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 font-mono text-sm font-bold tabular-nums whitespace-nowrap shrink-0 transition-colors ${timerColor}`}
             >
-              {formatTimer(secondsLeft)}
+              {isOneMinCritical ? (
+                <AlertTriangle className="h-4 w-4 text-red-700 shrink-0" />
+              ) : isFiveMinWarning ? (
+                <BellRing className="h-4 w-4 text-amber-700 shrink-0" />
+              ) : null}
+              <span>{formatTimer(secondsLeft)}</span>
+              {isFiveMinWarning && (
+                <span className="hidden md:inline font-sans text-[11px] font-semibold">
+                  · {isOneMinCritical ? t.examRoom.criticalAlarmBadge : t.examRoom.warningAlarmBadge}
+                </span>
+              )}
             </div>
 
             {/* Submit Button */}
@@ -721,11 +1239,36 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
         </div>
       </header>
 
-      {/* Final 5-Minute Alert Toast */}
-      {fiveMinNotice && (
-        <div className="fixed bottom-5 end-5 z-50 flex items-center gap-2 rounded-lg border border-amber-300 bg-amber-50 px-4 py-2.5 text-xs font-semibold text-amber-900 shadow-sm">
-          <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0" />
-          <span>{t.examRoom.finalFiveMinutesAlert}</span>
+      {/* Milestone Audio/Visual Toast (visible even when scrolled) */}
+      {alarmToastMsg && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`fixed bottom-5 end-5 z-50 flex items-center gap-2.5 rounded-lg border px-4 py-2.5 text-xs font-semibold shadow-sm ${
+            isOneMinCritical
+              ? 'border-red-300 bg-red-50 text-red-900'
+              : 'border-amber-300 bg-amber-50 text-amber-900'
+          }`}
+        >
+          {isOneMinCritical ? (
+            <AlertTriangle className="h-4 w-4 text-red-700 shrink-0" />
+          ) : (
+            <BellRing className="h-4 w-4 text-amber-700 shrink-0" />
+          )}
+          <span>{alarmToastMsg}</span>
+          <span dir="ltr" className="font-mono font-bold tabular-nums">
+            {formatTimer(secondsLeft)}
+          </span>
+        </div>
+      )}
+
+      {/* Teacher Time Extension Notification Toast */}
+      {timeExtendedToast !== null && (
+        <div className="fixed top-20 end-5 z-50 flex items-center gap-2 rounded-lg border border-emerald-300 bg-emerald-50 px-4 py-2.5 text-xs font-semibold text-emerald-900 shadow-sm">
+          <Clock className="h-4 w-4 text-emerald-700 shrink-0" />
+          <span className="tabular-nums">
+            +{timeExtendedToast} {t.common.minutes} · {t.examRoom.timeExtendedNotice}
+          </span>
         </div>
       )}
 
@@ -749,6 +1292,147 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
 
       {/* Main Content */}
       <main className="mx-auto grid w-full max-w-7xl flex-1 grid-cols-1 gap-6 p-4 sm:p-6 lg:grid-cols-12">
+        {/* Strict Fullscreen Required Bar */}
+        {exam.requireFullscreen && !isFullscreen && (
+          <div className="lg:col-span-12 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-violet-300 bg-violet-50 px-4 py-3 text-xs text-violet-950">
+            <div className="flex items-center gap-2 font-semibold">
+              <Maximize2 className="h-4 w-4 text-violet-700 shrink-0" />
+              <span>{t.enhancements.fullscreenRequiredNotice}</span>
+            </div>
+            <button
+              type="button"
+              onClick={requestExamFullscreen}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-violet-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-violet-800 whitespace-nowrap"
+            >
+              <Maximize2 className="h-3.5 w-3.5" />
+              <span>{t.enhancements.reenterFullscreenBtn}</span>
+            </button>
+          </div>
+        )}
+
+        {/* Live Proctor Warning Banner */}
+        {activeProctorWarning && (
+          <div
+            role="alert"
+            className="lg:col-span-12 flex flex-wrap items-start justify-between gap-3 rounded-xl border-2 border-red-400 bg-red-50 px-4 py-3 text-red-950 shadow-sm"
+          >
+            <div className="flex items-start gap-3">
+              <ShieldAlert className="h-5 w-5 text-red-700 shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                <p className="text-xs font-bold uppercase tracking-wide text-red-800">
+                  {t.enhancements.proctorWarningTitle}
+                </p>
+                <p className="text-sm font-semibold">{activeProctorWarning.message}</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setActiveProctorWarning(null)}
+              className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-2.5 py-1 text-xs font-medium text-red-800 hover:bg-red-100"
+            >
+              <X className="h-3.5 w-3.5" />
+              <span>{t.examRoom.acknowledgeAlert}</span>
+            </button>
+          </div>
+        )}
+
+        {/* Persistent 5-Minute & Final-Minute Visual Countdown Warning Alarm Banner */}
+        {isFiveMinWarning && !warningDismissed && (
+          <div
+            role="status"
+            aria-live="polite"
+            className={`lg:col-span-12 overflow-hidden rounded-xl border ${
+              isOneMinCritical
+                ? 'border-red-300 bg-red-50 text-red-950'
+                : 'border-amber-300 bg-amber-50 text-amber-950'
+            }`}
+          >
+            <div className="flex flex-col gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex items-start gap-3 sm:items-center">
+                <div
+                  className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border ${
+                    isOneMinCritical
+                      ? 'border-red-200 bg-red-100 text-red-700'
+                      : 'border-amber-200 bg-amber-100 text-amber-700'
+                  }`}
+                >
+                  {isOneMinCritical ? (
+                    <AlertTriangle className="h-5 w-5" />
+                  ) : (
+                    <BellRing className="h-5 w-5" />
+                  )}
+                </div>
+                <div className="space-y-0.5">
+                  <p className="text-xs font-bold">
+                    {isOneMinCritical
+                      ? t.examRoom.criticalAlarmBadge
+                      : t.examRoom.warningAlarmBadge}
+                  </p>
+                  <p className="text-sm font-medium leading-snug">
+                    {isOneMinCritical
+                      ? t.examRoom.finalOneMinuteAlert
+                      : t.examRoom.finalFiveMinutesAlert}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <div
+                  dir="ltr"
+                  className={`rounded-lg border px-3 py-1.5 font-mono text-base font-bold tabular-nums ${
+                    isOneMinCritical
+                      ? 'border-red-300 bg-white text-red-800'
+                      : 'border-amber-300 bg-white text-amber-900'
+                  }`}
+                >
+                  {formatTimer(secondsLeft)}
+                </div>
+                <button
+                  type="button"
+                  onClick={toggleSound}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                    isOneMinCritical
+                      ? 'border-red-200 bg-white text-red-800 hover:bg-red-100/60'
+                      : 'border-amber-200 bg-white text-amber-900 hover:bg-amber-100/60'
+                  }`}
+                >
+                  {soundEnabled ? (
+                    <Volume2 className="h-3.5 w-3.5" />
+                  ) : (
+                    <VolumeX className="h-3.5 w-3.5" />
+                  )}
+                  <span>{soundEnabled ? t.examRoom.soundAlertOn : t.examRoom.soundAlertOff}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setWarningDismissed(true)}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                    isOneMinCritical
+                      ? 'border-red-200 bg-white text-red-800 hover:bg-red-100/60'
+                      : 'border-amber-200 bg-white text-amber-900 hover:bg-amber-100/60'
+                  }`}
+                >
+                  <X className="h-3.5 w-3.5" />
+                  <span>{t.examRoom.acknowledgeAlert}</span>
+                </button>
+              </div>
+            </div>
+            {/* Visual 5-minute countdown progress bar */}
+            <div
+              className={`h-1.5 w-full ${
+                isOneMinCritical ? 'bg-red-200/70' : 'bg-amber-200/70'
+              }`}
+            >
+              <div
+                className={`h-full transition-[width] duration-700 ${
+                  isOneMinCritical ? 'bg-red-600' : 'bg-amber-600'
+                }`}
+                style={{ width: `${Math.min(100, Math.max(0, (secondsLeft / 300) * 100))}%` }}
+              />
+            </div>
+          </div>
+        )}
+
         {/* Question Viewport */}
         <div className="lg:col-span-8 space-y-4">
           <div className="flex items-center justify-between">
@@ -958,17 +1642,151 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
               >
                 {t.common.cancel}
               </button>
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => {
+                    setShowConfirmSubmit(false);
+                    handleFinalSubmit('manual');
+                  }}
+                  className="rounded-lg bg-blue-700 px-4 py-2 text-sm font-medium text-white hover:bg-blue-800"
+                >
+                  {t.common.submit}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+      {/* Floating Built-in Scientific Calculator */}
+      {showCalculator && (
+        <ScientificCalculator
+          title={t.enhancements.calculatorTitle}
+          onClose={() => setShowCalculator(false)}
+        />
+      )}
+
+      {/* Floating Persistent Scratchpad */}
+      {showScratchpad && (
+        <div className="fixed bottom-4 start-4 z-40 w-80 max-w-[calc(100vw-2rem)] rounded-xl border border-amber-300 bg-white shadow-xl overflow-hidden">
+          <div className="flex items-center justify-between border-b border-amber-200 bg-amber-50 px-3.5 py-2.5">
+            <div className="flex items-center gap-2 text-xs font-semibold text-amber-950">
+              <StickyNote className="h-4 w-4 text-amber-700" />
+              <span>{t.enhancements.scratchpadTitle}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowScratchpad(false)}
+              className="rounded p-1 text-amber-700 hover:bg-amber-100"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+          <div className="p-3 space-y-1.5">
+            <textarea
+              rows={7}
+              value={scratchpadText}
+              onChange={(e) => setScratchpadText(e.target.value)}
+              placeholder={t.enhancements.scratchpadPlaceholder}
+              className="w-full rounded-lg border border-amber-200 bg-amber-50/30 p-2.5 text-xs leading-relaxed text-slate-900 focus:border-amber-500 focus:outline-none"
+            />
+            <p className="text-[11px] text-amber-800/80">{t.enhancements.scratchpadSavedHint}</p>
+          </div>
+        </div>
+      )}
+
+      {/* Proctor Pause Overlay */}
+      {isPaused && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/80 backdrop-blur-xs p-4">
+          <div className="max-w-md w-full rounded-2xl border border-amber-300 bg-white p-7 text-center space-y-4 shadow-2xl">
+            <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-amber-100 text-amber-700">
+              <PauseCircle className="h-8 w-8" />
+            </div>
+            <h2 className="text-lg font-bold text-slate-900">
+              {t.enhancements.pausedOverlayTitle}
+            </h2>
+            <p className="text-sm text-slate-600 leading-relaxed">
+              {t.enhancements.pausedOverlayDesc}
+            </p>
+            <div
+              dir="ltr"
+              className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-4 py-2 font-mono text-base font-bold text-slate-800 tabular-nums"
+            >
+              <Clock className="h-4 w-4 text-amber-600" />
+              <span>{formatTimer(secondsLeft)}</span>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Accessibility & Keyboard Shortcuts Modal */}
+      {showA11yModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4">
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 text-slate-900 shadow-2xl space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <h3 className="text-sm font-bold flex items-center gap-2">
+                <Keyboard className="h-4 w-4 text-violet-700" />
+                <span>{t.enhancements.accessibilityBtn}</span>
+              </h3>
               <button
                 type="button"
-                disabled={submitting}
-                onClick={() => {
-                  setShowConfirmSubmit(false);
-                  handleFinalSubmit('manual');
-                }}
-                className="rounded-lg bg-blue-700 px-4 py-2 text-sm font-medium text-white hover:bg-blue-800"
+                onClick={() => setShowA11yModal(false)}
+                className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
               >
-                {t.common.submit}
+                <X className="h-4 w-4" />
               </button>
+            </div>
+
+            <div className="space-y-3 text-xs">
+              <div className="flex items-center justify-between gap-3">
+                <span className="font-semibold text-slate-700">{t.enhancements.highContrastLabel}</span>
+                <button
+                  type="button"
+                  onClick={() => setHighContrast((v) => !v)}
+                  className={`rounded-lg border px-3 py-1.5 font-semibold transition-colors ${
+                    highContrast
+                      ? 'border-amber-400 bg-slate-900 text-amber-300'
+                      : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                  }`}
+                >
+                  {highContrast ? 'ON' : 'OFF'}
+                </button>
+              </div>
+
+              <div className="space-y-1.5">
+                <span className="block font-semibold text-slate-700">{t.enhancements.fontSizeLabel}</span>
+                <div className="grid grid-cols-4 gap-2">
+                  {(['sm', 'md', 'lg', 'xl'] as const).map((sz) => (
+                    <button
+                      key={sz}
+                      type="button"
+                      onClick={() => setFontScale(sz)}
+                      className={`rounded-lg border py-2 text-xs font-bold uppercase transition-colors ${
+                        fontScale === sz
+                          ? 'border-blue-600 bg-blue-50 text-blue-800'
+                          : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                      }`}
+                    >
+                      {sz}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="border-t border-slate-100 pt-3 space-y-2">
+                <h4 className="font-bold text-slate-900">{t.enhancements.shortcutsTitle}</h4>
+                <div className="grid grid-cols-2 gap-y-1.5 text-[11px] text-slate-600">
+                  <span>{t.enhancements.shortcutNextPrev}</span>
+                  <span dir="ltr" className="text-end font-mono font-semibold text-slate-900">← / →</span>
+                  <span>{t.enhancements.shortcutFlag}</span>
+                  <span dir="ltr" className="text-end font-mono font-semibold text-slate-900">F</span>
+                  <span>{t.enhancements.shortcutOptions}</span>
+                  <span dir="ltr" className="text-end font-mono font-semibold text-slate-900">1 – 4</span>
+                  <span>{t.enhancements.shortcutCalc}</span>
+                  <span dir="ltr" className="text-end font-mono font-semibold text-slate-900">C</span>
+                  <span>{t.enhancements.shortcutHelp}</span>
+                  <span dir="ltr" className="text-end font-mono font-semibold text-slate-900">?</span>
+                </div>
+              </div>
             </div>
           </div>
         </div>

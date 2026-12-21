@@ -41,6 +41,13 @@
     break-inside: avoid;
     page-break-inside: avoid;
   }
+  .print-page-break {
+    break-before: page;
+    page-break-before: always;
+  }
+  body[data-print-portal="true"] #root {
+    display: none !important;
+  }
   body {
     background: #ffffff !important;
     color: #0f172a !important;

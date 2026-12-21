@@ -21,9 +21,19 @@ export function selectQuestionsForAttempt(
   allQuestions: Question[]
 ): { orderedQuestionIds: string[]; optionOrderMap: Record<string, string[]> } {
   const poolSet = new Set(exam.questionIds);
-  const candidateQuestions = allQuestions.filter((q) =>
+  let candidateQuestions = allQuestions.filter((q) =>
     poolSet.size > 0 ? poolSet.has(q.id) : q.subjectId === exam.subjectId
   );
+
+  if (exam.blueprintTags && exam.blueprintTags.length > 0 && exam.selectionMode === 'pool_by_difficulty') {
+    const tagSet = new Set(exam.blueprintTags.map((t) => t.trim().toLowerCase()).filter(Boolean));
+    const tagMatched = candidateQuestions.filter((q) =>
+      (q.tags || []).some((t) => tagSet.has(t.trim().toLowerCase()))
+    );
+    if (tagMatched.length > 0) {
+      candidateQuestions = tagMatched;
+    }
+  }
 
   let selected: Question[] = [];
   if (exam.selectionMode === 'pool_by_difficulty' && exam.poolConfig) {
@@ -191,6 +201,35 @@ export function finalizeSubmissionScores(
   exam: Exam,
   allQuestions: Question[]
 ): Submission {
+  const curve = Number(exam.curvePoints || 0);
+
+  if (submission.isPaperEntry) {
+    const maxPossibleScore = Math.max(0, Number(submission.maxPossibleScore || 0));
+    const baseScore = Number((submission.autoScore + submission.manualScore).toFixed(2));
+    const curved = maxPossibleScore > 0
+      ? Math.min(maxPossibleScore, Math.max(0, Number((baseScore + curve).toFixed(2))))
+      : Math.max(0, Number((baseScore + curve).toFixed(2)));
+    const totalScore =
+      submission.appeal?.status === 'approved' &&
+      typeof submission.appeal.adjustedTotalScore === 'number'
+        ? maxPossibleScore > 0
+          ? Math.min(maxPossibleScore, Math.max(0, submission.appeal.adjustedTotalScore))
+          : Math.max(0, submission.appeal.adjustedTotalScore)
+        : curved;
+    const percentage =
+      maxPossibleScore > 0
+        ? Number(((totalScore / maxPossibleScore) * 100).toFixed(1))
+        : 0;
+    const passed = percentage >= exam.passingScorePercent;
+    return {
+      ...submission,
+      totalScore,
+      percentage,
+      passed,
+      status: 'graded',
+    };
+  }
+
   const qMap = new Map(allQuestions.map((q) => [q.id, q]));
   let autoScore = 0;
   let manualScore = 0;
@@ -221,7 +260,18 @@ export function finalizeSubmissionScores(
 
   autoScore = Math.max(0, Number(autoScore.toFixed(2)));
   manualScore = Number(manualScore.toFixed(2));
-  const totalScore = Number((autoScore + manualScore).toFixed(2));
+  const rawCurved = Number((autoScore + manualScore + curve).toFixed(2));
+  const curvedTotal =
+    maxPossibleScore > 0
+      ? Math.min(maxPossibleScore, Math.max(0, rawCurved))
+      : Math.max(0, rawCurved);
+  const totalScore =
+    submission.appeal?.status === 'approved' &&
+    typeof submission.appeal.adjustedTotalScore === 'number'
+      ? maxPossibleScore > 0
+        ? Math.min(maxPossibleScore, Math.max(0, submission.appeal.adjustedTotalScore))
+        : Math.max(0, submission.appeal.adjustedTotalScore)
+      : curvedTotal;
   const percentage =
     maxPossibleScore > 0
       ? Number(((totalScore / maxPossibleScore) * 100).toFixed(1))

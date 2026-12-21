@@ -7,6 +7,10 @@ import {
   User,
   UserRole,
 } from '../types/schema';
+import type {
+  ComprehensiveAnalyticsReport,
+  InstitutionStudentAnalyticsReport,
+} from './analyticsEngine';
 
 export interface CredentialBadgeRecord {
   id: string;
@@ -641,4 +645,582 @@ export async function exportBadgesPdf(
 
   const prefix = options.filenamePrefix || 'badges';
   pdf.save(`${prefix}-${options.paperSize}-${options.orientation}.pdf`);
+}
+
+export function exportAnalyticsReportCsv(
+  report: ComprehensiveAnalyticsReport,
+  meta: { title: string; scopeLabel: string },
+  filename = 'zanst-analytics-report.csv'
+): void {
+  const lines: string[] = [];
+  lines.push([meta.title, meta.scopeLabel, new Date().toISOString()].map(escapeCsvCell).join(','));
+  lines.push('');
+
+  lines.push(['SECTION', 'METRIC', 'VALUE'].map(escapeCsvCell).join(','));
+  const s = report.summary;
+  const summaryRows: [string, string | number][] = [
+    ['Total Completed Submissions', s.totalCompleted],
+    ['Passed Count', s.passedCount],
+    ['Failed Count', s.failedCount],
+    ['Pass Rate (%)', `${s.passRate}%`],
+    ['Mean Score (%)', `${s.meanScore}%`],
+    ['Median Score (%)', `${s.medianScore}%`],
+    ['Std Deviation (%)', s.stdDev],
+    ['Min Score (%)', `${s.minScore}%`],
+    ['Max Score (%)', `${s.maxScore}%`],
+    ['Avg Completion Time (min)', s.avgCompletionMinutes],
+    ['Total Proctoring Violations', s.totalViolations],
+  ];
+  for (const [k, v] of summaryRows) {
+    lines.push(['Summary', k, v].map(escapeCsvCell).join(','));
+  }
+
+  lines.push('');
+  lines.push(['Grade Band', 'Grade Code', 'Submissions', 'Share (%)'].map(escapeCsvCell).join(','));
+  for (const b of report.gradeDistribution) {
+    lines.push([b.label, b.gradeCode, b.count, `${b.percentOfTotal}%`].map(escapeCsvCell).join(','));
+  }
+
+  lines.push('');
+  lines.push(
+    [
+      'Exam Title',
+      'Subject',
+      'Department',
+      'Attempts',
+      'Passed',
+      'Failed',
+      'Pass Rate (%)',
+      'Mean (%)',
+      'Median (%)',
+      'Avg Time (min)',
+    ]
+      .map(escapeCsvCell)
+      .join(',')
+  );
+  for (const ex of report.examBreakdown) {
+    lines.push(
+      [
+        ex.exam.title,
+        ex.subjectName,
+        ex.departmentName,
+        ex.attemptsCount,
+        ex.passedCount,
+        ex.failedCount,
+        `${ex.passRate}%`,
+        `${ex.meanScore}%`,
+        `${ex.medianScore}%`,
+        ex.avgMinutes,
+      ]
+        .map(escapeCsvCell)
+        .join(',')
+    );
+  }
+
+  lines.push('');
+  lines.push(
+    [
+      'Question Stem',
+      'Subject',
+      'Type',
+      'Tagged Difficulty',
+      'Observed Difficulty',
+      'Attempts',
+      'Correct (%)',
+      'Miss Rate (%)',
+      'Avg Points',
+      'Max Points',
+      'Discrimination Index',
+    ]
+      .map(escapeCsvCell)
+      .join(',')
+  );
+  for (const qm of report.questionMetrics) {
+    lines.push(
+      [
+        qm.question.stem,
+        qm.subjectName,
+        qm.type,
+        qm.taggedDifficulty,
+        qm.observedDifficulty,
+        qm.attempts,
+        `${qm.facilityIndex}%`,
+        `${qm.missRate}%`,
+        qm.avgEarnedPoints,
+        qm.question.points,
+        qm.discriminationIndex !== null ? qm.discriminationIndex : 'N/A',
+      ]
+        .map(escapeCsvCell)
+        .join(',')
+    );
+  }
+
+  const csvContent = '\uFEFF' + lines.join('\n');
+  const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+  triggerDownload(blob, filename);
+}
+
+export function exportAnalyticsReportExcel(
+  report: ComprehensiveAnalyticsReport,
+  meta: { title: string; scopeLabel: string },
+  filename = 'zanst-analytics-report.xls'
+): void {
+  const s = report.summary;
+  const distRows = report.gradeDistribution
+    .map(
+      (b) => `<tr>
+        <td>${escapeHtml(b.label)}</td>
+        <td>${escapeHtml(b.gradeCode)}</td>
+        <td>${b.count}</td>
+        <td>${b.percentOfTotal}%</td>
+      </tr>`
+    )
+    .join('');
+
+  const examRows = report.examBreakdown
+    .map(
+      (ex) => `<tr>
+        <td>${escapeHtml(ex.exam.title)}</td>
+        <td>${escapeHtml(ex.subjectName)}</td>
+        <td>${ex.attemptsCount}</td>
+        <td>${ex.passedCount}</td>
+        <td>${ex.failedCount}</td>
+        <td>${ex.passRate}%</td>
+        <td>${ex.meanScore}%</td>
+        <td>${ex.medianScore}%</td>
+        <td>${ex.avgMinutes}</td>
+      </tr>`
+    )
+    .join('');
+
+  const qRows = report.questionMetrics
+    .map(
+      (qm) => `<tr>
+        <td>${escapeHtml(qm.question.stem)}</td>
+        <td>${escapeHtml(qm.subjectName)}</td>
+        <td>${escapeHtml(qm.taggedDifficulty)}</td>
+        <td>${escapeHtml(qm.observedDifficulty)}</td>
+        <td>${qm.attempts}</td>
+        <td>${qm.facilityIndex}%</td>
+        <td>${qm.missRate}%</td>
+        <td>${qm.avgEarnedPoints} / ${qm.question.points}</td>
+        <td>${qm.discriminationIndex !== null ? qm.discriminationIndex : '—'}</td>
+      </tr>`
+    )
+    .join('');
+
+  const html = `
+    <html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel">
+      <head><meta charset="UTF-8" /></head>
+      <body>
+        <h2>${escapeHtml(meta.title)} — ${escapeHtml(meta.scopeLabel)}</h2>
+        <table border="1">
+          <thead><tr><th>Metric</th><th>Value</th></tr></thead>
+          <tbody>
+            <tr><td>Completed Submissions</td><td>${s.totalCompleted}</td></tr>
+            <tr><td>Pass Rate</td><td>${s.passRate}% (${s.passedCount} / ${s.totalCompleted})</td></tr>
+            <tr><td>Mean / Median / StdDev</td><td>${s.meanScore}% / ${s.medianScore}% / ${s.stdDev}</td></tr>
+            <tr><td>Min / Max Score</td><td>${s.minScore}% / ${s.maxScore}%</td></tr>
+            <tr><td>Avg Completion Time</td><td>${s.avgCompletionMinutes} min</td></tr>
+          </tbody>
+        </table>
+        <br/>
+        <table border="1">
+          <thead><tr><th>Score Band</th><th>Grade</th><th>Count</th><th>Share</th></tr></thead>
+          <tbody>${distRows}</tbody>
+        </table>
+        <br/>
+        <table border="1">
+          <thead><tr><th>Exam</th><th>Subject</th><th>Attempts</th><th>Passed</th><th>Failed</th><th>Pass Rate</th><th>Mean</th><th>Median</th><th>Avg Min</th></tr></thead>
+          <tbody>${examRows}</tbody>
+        </table>
+        <br/>
+        <table border="1">
+          <thead><tr><th>Question</th><th>Subject</th><th>Tagged Difficulty</th><th>Observed Difficulty</th><th>Attempts</th><th>Correct Rate</th><th>Miss Rate</th><th>Avg Score</th><th>Discrimination</th></tr></thead>
+          <tbody>${qRows}</tbody>
+        </table>
+      </body>
+    </html>
+  `;
+
+  const blob = new Blob(['\uFEFF' + html], {
+    type: 'application/vnd.ms-excel;charset=utf-8;',
+  });
+  triggerDownload(blob, filename);
+}
+
+export function exportStudentAnalyticsCsv(
+  report: InstitutionStudentAnalyticsReport,
+  meta: { title: string; brandName: string; scopeLabel: string },
+  filename = 'institution-student-analytics.csv'
+): void {
+  const lines: string[] = [];
+  const generatedAt = new Date().toISOString();
+
+  lines.push(
+    [meta.title, meta.brandName, meta.scopeLabel, generatedAt]
+      .map(escapeCsvCell)
+      .join(',')
+  );
+  lines.push('');
+
+  lines.push(['SUMMARY METRIC', 'VALUE'].map(escapeCsvCell).join(','));
+  const s = report.summary;
+  const summaryRows: [string, string | number][] = [
+    ['Total Students', s.totalStudents],
+    ['Active Students', s.activeStudents],
+    ['Students Assessed', s.studentsWithAttempts],
+    ['Completed Attempts', s.totalCompletedAttempts],
+    ['Institution Mean Score (%)', `${s.institutionMeanScore}%`],
+    ['Institution Pass Rate (%)', `${s.institutionPassRate}%`],
+    ['Average GPA', s.avgGpa.toFixed(2)],
+    [
+      'Average Attendance Rate (%)',
+      s.avgAttendanceRate !== null ? `${s.avgAttendanceRate}%` : 'N/A',
+    ],
+    ['Total Proctoring Violations', s.totalViolations],
+  ];
+  for (const [k, v] of summaryRows) {
+    lines.push([k, v].map(escapeCsvCell).join(','));
+  }
+
+  lines.push('');
+  lines.push(
+    [
+      'Student Code',
+      'Full Name',
+      'Username',
+      'Email',
+      'Status',
+      'Department',
+      'Stage',
+      'Section',
+      'Completed Attempts',
+      'Passed',
+      'Failed',
+      'Pending Review',
+      'Pass Rate (%)',
+      'Mean Score (%)',
+      'Median Score (%)',
+      'Best Score (%)',
+      'Lowest Score (%)',
+      'Total Earned Points',
+      'Total Max Points',
+      'Weighted Score (%)',
+      'Letter Grade',
+      'GPA',
+      'Attendance Rate (%)',
+      'Present',
+      'Late',
+      'Excused',
+      'Absent',
+      'Proctoring Violations',
+      'Last Submission',
+    ]
+      .map(escapeCsvCell)
+      .join(',')
+  );
+
+  for (const r of report.rows) {
+    lines.push(
+      [
+        r.student.studentCode || '—',
+        r.student.fullName,
+        r.student.username,
+        r.student.email,
+        r.student.status,
+        r.departmentName,
+        r.stageName,
+        r.sectionName,
+        r.attemptsCount,
+        r.passedCount,
+        r.failedCount,
+        r.pendingCount,
+        `${r.passRate}%`,
+        r.meanScore !== null ? `${r.meanScore}%` : '—',
+        r.medianScore !== null ? `${r.medianScore}%` : '—',
+        r.bestScore !== null ? `${r.bestScore}%` : '—',
+        r.lowestScore !== null ? `${r.lowestScore}%` : '—',
+        r.totalEarnedPoints,
+        r.totalMaxPoints,
+        r.weightedPercent !== null ? `${r.weightedPercent}%` : '—',
+        r.letterGrade,
+        r.gpaPoints !== null ? r.gpaPoints.toFixed(2) : '—',
+        r.attendanceRate !== null ? `${r.attendanceRate}%` : '—',
+        r.attendancePresent,
+        r.attendanceLate,
+        r.attendanceExcused,
+        r.attendanceAbsent,
+        r.totalViolations,
+        r.lastSubmittedAt || '—',
+      ]
+        .map(escapeCsvCell)
+        .join(',')
+    );
+  }
+
+  const csvContent = '\uFEFF' + lines.join('\n');
+  const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+  triggerDownload(blob, filename);
+}
+
+export function exportStudentAnalyticsExcel(
+  report: InstitutionStudentAnalyticsReport,
+  meta: { title: string; brandName: string; scopeLabel: string },
+  filename = 'institution-student-analytics.xls'
+): void {
+  const s = report.summary;
+  const studentRows = report.rows
+    .map(
+      (r) => `<tr>
+        <td style="font-family:monospace;">${escapeHtml(r.student.studentCode || '—')}</td>
+        <td>${escapeHtml(r.student.fullName)}</td>
+        <td style="font-family:monospace;">${escapeHtml(r.student.username)}</td>
+        <td>${escapeHtml(r.student.status)}</td>
+        <td>${escapeHtml(r.departmentName)}</td>
+        <td>${escapeHtml(r.stageName)}</td>
+        <td>${escapeHtml(r.sectionName)}</td>
+        <td>${r.attemptsCount}</td>
+        <td>${r.passedCount}</td>
+        <td>${r.failedCount}</td>
+        <td>${r.pendingCount}</td>
+        <td>${r.passRate}%</td>
+        <td>${r.meanScore !== null ? `${r.meanScore}%` : '—'}</td>
+        <td>${r.medianScore !== null ? `${r.medianScore}%` : '—'}</td>
+        <td>${r.bestScore !== null ? `${r.bestScore}%` : '—'}</td>
+        <td>${r.lowestScore !== null ? `${r.lowestScore}%` : '—'}</td>
+        <td>${r.totalEarnedPoints} / ${r.totalMaxPoints}</td>
+        <td style="font-weight:bold;">${r.weightedPercent !== null ? `${r.weightedPercent}%` : '—'}</td>
+        <td style="font-weight:bold;text-align:center;">${escapeHtml(r.letterGrade)}</td>
+        <td style="font-family:monospace;">${r.gpaPoints !== null ? r.gpaPoints.toFixed(2) : '—'}</td>
+        <td>${r.attendanceRate !== null ? `${r.attendanceRate}%` : '—'}</td>
+        <td>${r.attendancePresent} / ${r.attendanceLate} / ${r.attendanceExcused} / ${r.attendanceAbsent}</td>
+        <td>${r.totalViolations}</td>
+        <td style="font-family:monospace;">${escapeHtml(
+          r.lastSubmittedAt ? new Date(r.lastSubmittedAt).toLocaleString() : '—'
+        )}</td>
+      </tr>`
+    )
+    .join('');
+
+  const html = `
+    <html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel">
+      <head><meta charset="UTF-8" /></head>
+      <body>
+        <h2>${escapeHtml(meta.brandName)} — ${escapeHtml(meta.title)}</h2>
+        <p style="color:#475569;font-size:12px;">${escapeHtml(meta.scopeLabel)} · ${escapeHtml(
+          new Date().toLocaleString()
+        )}</p>
+        <table border="1">
+          <thead>
+            <tr style="background:#0f172a;color:#ffffff;font-weight:bold;">
+              <th>Total Students</th>
+              <th>Active Students</th>
+              <th>Students Assessed</th>
+              <th>Completed Attempts</th>
+              <th>Institution Mean</th>
+              <th>Institution Pass Rate</th>
+              <th>Average GPA</th>
+              <th>Average Attendance</th>
+              <th>Total Violations</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>${s.totalStudents}</td>
+              <td>${s.activeStudents}</td>
+              <td>${s.studentsWithAttempts}</td>
+              <td>${s.totalCompletedAttempts}</td>
+              <td>${s.institutionMeanScore}%</td>
+              <td>${s.institutionPassRate}%</td>
+              <td>${s.avgGpa.toFixed(2)}</td>
+              <td>${s.avgAttendanceRate !== null ? `${s.avgAttendanceRate}%` : '—'}</td>
+              <td>${s.totalViolations}</td>
+            </tr>
+          </tbody>
+        </table>
+        <br/>
+        <table border="1">
+          <thead>
+            <tr style="background:#1d4ed8;color:#ffffff;font-weight:bold;">
+              <th>Student Code</th>
+              <th>Full Name</th>
+              <th>Username</th>
+              <th>Status</th>
+              <th>Department</th>
+              <th>Stage</th>
+              <th>Section</th>
+              <th>Attempts</th>
+              <th>Passed</th>
+              <th>Failed</th>
+              <th>Pending</th>
+              <th>Pass Rate</th>
+              <th>Mean Score</th>
+              <th>Median Score</th>
+              <th>Best Score</th>
+              <th>Lowest Score</th>
+              <th>Points (Earned / Max)</th>
+              <th>Weighted %</th>
+              <th>Letter Grade</th>
+              <th>GPA</th>
+              <th>Attendance %</th>
+              <th>Att (P/L/E/A)</th>
+              <th>Violations</th>
+              <th>Last Submission</th>
+            </tr>
+          </thead>
+          <tbody>${studentRows}</tbody>
+        </table>
+      </body>
+    </html>
+  `;
+
+  const blob = new Blob(['\uFEFF' + html], {
+    type: 'application/vnd.ms-excel;charset=utf-8;',
+  });
+  triggerDownload(blob, filename);
+}
+
+export function exportViolationsCsv(
+  submissions: Submission[],
+  exams: Exam[],
+  users: User[],
+  filename = 'proctoring-violations.csv'
+): void {
+  const examMap = new Map(exams.map((e) => [e.id, e]));
+  const userMap = new Map(users.map((u) => [u.id, u]));
+
+  const headers = [
+    'Timestamp',
+    'Student Name',
+    'Username',
+    'Student Code',
+    'Exam Title',
+    'Attempt #',
+    'Status',
+    'Event Type',
+    'Detail',
+    'Total Violations',
+    'Max Violations',
+  ];
+
+  const rows: string[] = [];
+  for (const s of submissions) {
+    const stu = userMap.get(s.studentId);
+    const ex = examMap.get(s.examId);
+    for (const v of s.violations || []) {
+      rows.push(
+        [
+          v.timestamp,
+          stu?.fullName || s.studentId,
+          stu?.username || '',
+          stu?.studentCode || '—',
+          ex?.title || s.examId,
+          s.attemptNumber,
+          s.status,
+          v.type,
+          v.detail,
+          s.violations.length,
+          ex?.maxViolations ?? 3,
+        ]
+          .map(escapeCsvCell)
+          .join(',')
+      );
+    }
+    for (const w of s.proctorWarnings || []) {
+      rows.push(
+        [
+          w.sentAt,
+          stu?.fullName || s.studentId,
+          stu?.username || '',
+          stu?.studentCode || '—',
+          ex?.title || s.examId,
+          s.attemptNumber,
+          s.status,
+          'proctor_warning',
+          `${w.senderName}: ${w.message}`,
+          s.violations.length,
+          ex?.maxViolations ?? 3,
+        ]
+          .map(escapeCsvCell)
+          .join(',')
+      );
+    }
+  }
+
+  const csvContent = '\uFEFF' + [headers.join(','), ...rows].join('\n');
+  const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+  triggerDownload(blob, filename);
+}
+
+export function exportViolationsExcel(
+  submissions: Submission[],
+  exams: Exam[],
+  users: User[],
+  filename = 'proctoring-violations.xls'
+): void {
+  const examMap = new Map(exams.map((e) => [e.id, e]));
+  const userMap = new Map(users.map((u) => [u.id, u]));
+
+  const bodyRows: string[] = [];
+  for (const s of submissions) {
+    const stu = userMap.get(s.studentId);
+    const ex = examMap.get(s.examId);
+    for (const v of s.violations || []) {
+      bodyRows.push(`<tr>
+        <td style="font-family:monospace;">${escapeHtml(new Date(v.timestamp).toLocaleString())}</td>
+        <td>${escapeHtml(stu?.fullName || s.studentId)}</td>
+        <td style="font-family:monospace;">${escapeHtml(stu?.studentCode || stu?.username || '—')}</td>
+        <td>${escapeHtml(ex?.title || s.examId)}</td>
+        <td>#${s.attemptNumber}</td>
+        <td>${escapeHtml(s.status)}</td>
+        <td style="color:#b91c1c;font-weight:bold;">${escapeHtml(v.type)}</td>
+        <td>${escapeHtml(v.detail)}</td>
+        <td>${s.violations.length} / ${ex?.maxViolations ?? 3}</td>
+      </tr>`);
+    }
+    for (const w of s.proctorWarnings || []) {
+      bodyRows.push(`<tr>
+        <td style="font-family:monospace;">${escapeHtml(new Date(w.sentAt).toLocaleString())}</td>
+        <td>${escapeHtml(stu?.fullName || s.studentId)}</td>
+        <td style="font-family:monospace;">${escapeHtml(stu?.studentCode || stu?.username || '—')}</td>
+        <td>${escapeHtml(ex?.title || s.examId)}</td>
+        <td>#${s.attemptNumber}</td>
+        <td>${escapeHtml(s.status)}</td>
+        <td style="color:#b45309;font-weight:bold;">proctor_warning</td>
+        <td>${escapeHtml(`${w.senderName}: ${w.message}`)}</td>
+        <td>${s.violations.length} / ${ex?.maxViolations ?? 3}</td>
+      </tr>`);
+    }
+  }
+
+  const html = `
+    <html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel">
+      <head><meta charset="UTF-8" /></head>
+      <body>
+        <h2>Proctoring Violations & Warnings Log</h2>
+        <table border="1">
+          <thead>
+            <tr style="background:#0f172a;color:#ffffff;font-weight:bold;">
+              <th>Timestamp</th>
+              <th>Student Name</th>
+              <th>Code / Username</th>
+              <th>Exam</th>
+              <th>Attempt</th>
+              <th>Status</th>
+              <th>Type</th>
+              <th>Detail</th>
+              <th>Violations</th>
+            </tr>
+          </thead>
+          <tbody>${bodyRows.join('')}</tbody>
+        </table>
+      </body>
+    </html>
+  `;
+
+  const blob = new Blob(['\uFEFF' + html], {
+    type: 'application/vnd.ms-excel;charset=utf-8;',
+  });
+  triggerDownload(blob, filename);
 }

@@ -8,6 +8,8 @@ export interface PrintSettings {
   orientation: PrintOrientation;
 }
 
+export type InstitutionLevel = 'basic' | 'high_school' | 'institute' | 'university';
+
 export type UserRole = 'admin' | 'teacher' | 'student';
 
 export type DifficultyLevel = 'easy' | 'medium' | 'hard';
@@ -44,6 +46,23 @@ export interface Department {
   name: string;
   code: string;
   headName: string;
+  institutionLevel?: InstitutionLevel;
+}
+
+export interface AcademicStage {
+  id: string;
+  name: string;
+  code: string;
+  departmentId: string;
+  orderIndex?: number;
+}
+
+export interface ClassSection {
+  id: string;
+  name: string;
+  code: string;
+  departmentId: string;
+  stageId: string;
 }
 
 export interface Subject {
@@ -51,6 +70,7 @@ export interface Subject {
   name: string;
   code: string;
   departmentId: string;
+  stageId?: string;
   academicYearId: string;
 }
 
@@ -62,9 +82,15 @@ export interface User {
   role: UserRole;
   isMainAdmin?: boolean;
   departmentId?: string;
+  stageId?: string;
+  sectionId?: string;
   academicYearId?: string;
   assignedSubjectIds?: string[];
+  assignedStageIds?: string[];
+  assignedSectionIds?: string[];
   studentCode?: string;
+  accommodationExtraPercent?: number;
+  accommodationNote?: string;
   status: 'active' | 'suspended';
   passwordHash?: string;
   createdAt: string;
@@ -105,6 +131,8 @@ export interface Question {
   difficulty: DifficultyLevel;
   points: number;
   stem: string;
+  passageTitle?: string;
+  passage?: string;
   imageUrl?: string;
   options?: QuestionOption[];
   correctOptionIds?: string[];
@@ -113,6 +141,7 @@ export interface Question {
   matchingPairs?: MatchingPair[];
   rubric?: RubricCriterion[];
   explanation?: string;
+  tags?: string[];
   createdAt: string;
 }
 
@@ -122,6 +151,68 @@ export interface PoolConfig {
   hard: number;
 }
 
+export interface GradingScaleBand {
+  label: string;
+  minPercent: number;
+  gpaPoints: number;
+}
+
+export interface SubjectWeights {
+  exam: number;
+  quiz: number;
+  assignment: number;
+  attendance: number;
+}
+
+export interface InstitutionSettings {
+  institutionName?: string;
+  institutionSubtitle?: string;
+  institutionLogoUrl?: string;
+  gradingScale: GradingScaleBand[];
+  defaultWeights: SubjectWeights;
+}
+
+export type AttendanceStatus = 'present' | 'late' | 'excused' | 'absent';
+
+export interface AttendanceRecord {
+  id: string;
+  subjectId: string;
+  stageId?: string;
+  sectionId?: string;
+  studentId: string;
+  date: string;
+  status: AttendanceStatus;
+  note?: string;
+  recordedBy: string;
+  updatedAt: string;
+}
+
+export interface Announcement {
+  id: string;
+  title: string;
+  body: string;
+  authorId: string;
+  authorName: string;
+  authorRole: UserRole;
+  departmentId?: string;
+  stageId?: string;
+  sectionId?: string;
+  subjectId?: string;
+  pinned?: boolean;
+  createdAt: string;
+}
+
+export interface GradeAppeal {
+  id: string;
+  studentMessage: string;
+  submittedAt: string;
+  status: 'pending' | 'approved' | 'rejected';
+  teacherReply?: string;
+  adjustedTotalScore?: number;
+  resolvedBy?: string;
+  resolvedAt?: string;
+}
+
 export interface Exam {
   id: string;
   title: string;
@@ -129,6 +220,8 @@ export interface Exam {
   assessmentType: AssessmentType;
   subjectId: string;
   departmentId: string;
+  targetStageId?: string;
+  targetSectionIds?: string[];
   academicYearId: string;
   teacherId: string;
   durationMinutes: number;
@@ -143,8 +236,13 @@ export interface Exam {
   selectionMode: 'fixed' | 'pool_by_difficulty';
   questionIds: string[];
   poolConfig?: PoolConfig;
+  blueprintTags?: string[];
+  curvePoints?: number;
   resultsReleased: boolean;
   status: 'draft' | 'published' | 'archived';
+  accessPin?: string;
+  hasAccessPin?: boolean;
+  requireFullscreen?: boolean;
   createdAt: string;
 }
 
@@ -158,9 +256,16 @@ export interface StudentAnswer {
 
 export interface ViolationEvent {
   id: string;
-  type: 'tab_switch' | 'window_blur' | 'context_menu' | 'clipboard_shortcut';
+  type: 'tab_switch' | 'window_blur' | 'context_menu' | 'clipboard_shortcut' | 'fullscreen_exit';
   timestamp: string;
   detail: string;
+}
+
+export interface ProctorWarning {
+  id: string;
+  message: string;
+  sentAt: string;
+  senderName: string;
 }
 
 export interface ManualQuestionGrade {
@@ -193,7 +298,15 @@ export interface Submission {
   percentage: number;
   passed: boolean;
   manualGrades: Record<string, ManualQuestionGrade>;
-  autoSubmittedReason?: 'time_expired' | 'max_violations' | 'manual';
+  proctorWarnings?: ProctorWarning[];
+  appeal?: GradeAppeal;
+  isPaperEntry?: boolean;
+  isPaused?: boolean;
+  pausedAt?: string;
+  totalPausedMs?: number;
+  accommodationAppliedPercent?: number;
+  verificationCode?: string;
+  autoSubmittedReason?: 'time_expired' | 'max_violations' | 'manual' | 'teacher_forced';
 }
 
 export interface AuditLog {
@@ -211,10 +324,15 @@ export interface AuditLog {
 export interface SystemDatabase {
   academicYears: AcademicYear[];
   departments: Department[];
+  stages: AcademicStage[];
+  sections: ClassSection[];
   subjects: Subject[];
   users: User[];
   questions: Question[];
   exams: Exam[];
   submissions: Submission[];
   auditLogs: AuditLog[];
+  institutionSettings?: InstitutionSettings;
+  attendanceRecords?: AttendanceRecord[];
+  announcements?: Announcement[];
 }

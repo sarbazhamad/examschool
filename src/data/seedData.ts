@@ -3,6 +3,8 @@ import { SystemDatabase } from '../types/schema';
 export const INITIAL_SEED_DATA: SystemDatabase = {
   academicYears: [],
   departments: [],
+  stages: [],
+  sections: [],
   subjects: [],
   users: [
     {

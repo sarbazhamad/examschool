@@ -39,6 +39,20 @@ export const requireFirebaseToken = async (
   }
 };
 
+export async function authenticateBearerToken(token: string): Promise<UserWithVault | null> {
+  const clean = token.trim();
+  if (!clean) return null;
+  try {
+    const uid = verifySessionToken(clean);
+    if (!uid) return null;
+    const appUser = await findUserById(uid);
+    if (!appUser || appUser.status !== 'active') return null;
+    return appUser;
+  } catch {
+    return null;
+  }
+}
+
 export const requireAuth = async (
   req: AuthRequest,
   res: Response,
@@ -57,21 +71,7 @@ export const requireAuth = async (
   }
 
   try {
-    // 1. Firebase ID Token (3-part JWT)
-    if (token.split('.').length === 3) {
-      const decoded = await adminAuth.verifyIdToken(token);
-      req.user = decoded;
-      const appUser = await findUserByFirebaseIdentity(decoded.uid, decoded.email);
-      if (!appUser || appUser.status !== 'active') {
-        res.status(401).json({ error: 'Account not registered or suspended' });
-        return;
-      }
-      req.authUser = appUser;
-      next();
-      return;
-    }
-
-    // 2. App-signed session token for username/password badge credentials
+    // Only app-signed session tokens from admin-created username/password accounts
     const uid = verifySessionToken(token);
     if (!uid) {
       res.status(401).json({ error: 'Authentication required' });
